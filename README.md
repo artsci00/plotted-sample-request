@@ -23,9 +23,14 @@ only see the workspace it was made in, so there are two keys.
    published template page, ••• → Connections → Sample refresh: Executive OS,
    1:1 Meeting Tracker, Performance & Feedback Tracker, Career Growth Tracker,
    Interview Loop & Scorecards, Research Repository OS, Competitor Signal
-   Tracker, The Scholar, Assignment Tracker. Only the published pages, not test
-   duplicates. The integration can only touch pages connected to it, so this is
-   the safety list.
+   Tracker, The Scholar, Assignment Tracker. Also connect the **Gumroad
+   delivery** page, which holds the copies Gumroad buyers duplicate. Don't
+   connect test duplicates or drafts. The integration can only touch pages
+   connected to it, so this is the safety list.
+
+   Each copy of a template (the Marketplace original, the Gumroad copy) is
+   refreshed on its own, from its own reference row. More than three copies of
+   one template is treated as a mistake and refused.
 3. **GitHub secrets.** Settings → Secrets and variables → Actions:
    `NOTION_TOKEN` = first workspace's secret, `NOTION_TOKEN_2` = second's.
    Which is which doesn't matter; the script finds each template wherever it is.
@@ -72,9 +77,12 @@ row's date (or the offset in `TEMPLATES`) before running for real.
 - *not found in any workspace* — the row was renamed or deleted, or the
   template isn't connected to its workspace's integration. Fix the row title in
   `TEMPLATES` or reconnect.
-- *found N times* or *more than one workspace* — a copy of the template is
-  connected. Disconnect the copy.
-- *no 'X' database found* — a database was renamed. Update `targets`.
+- *N rows named … inside the same template* — two sample rows share the
+  reference row's name. Rename or delete one.
+- *N copies found, more than the 3 expected* — drafts or test duplicates are
+  connected. Disconnect them.
+- *no 'X' database inside this template* — a database was renamed. The line
+  after it lists the databases the template does contain; update `targets`.
 - GitHub emails you when a run fails.
 
 ## Adding a template

@@ -194,18 +194,41 @@ class AmbiguityTests(unittest.TestCase):
         self.assertEqual(w.date_of("g", "Captured"), "2026-11-01")
         self.assertEqual(w.date_of("h", "Captured"), "2026-01-01")
 
-    def test_duplicate_reference_row_stops_the_template(self):
+    def test_each_copy_of_a_template_is_refreshed_on_its_own(self):
+        # Marketplace original and Gumroad delivery copy, at different dates.
+        dbs = [database("x", "Feedback Log", {"type": "page_id", "page_id": "P1"}),
+               database("y", "Feedback Log", {"type": "page_id", "page_id": "P1 copy"})]
+        pages = [page("1", "Caught it", "x", Date="2026-08-28"),
+                 page("1a", "Old note", "x", Date="2026-06-19"),
+                 page("2", "Caught it", "y", Date="2026-11-01"),
+                 page("2a", "Old note", "y", Date="2026-09-01")]
+        w = FakeNotion(dbs, pages)
+        copies = r.locate([("NOTION_TOKEN", w)], TPL)
+        self.assertEqual(len(copies), 2)
+        for _, client, ref in copies:
+            r.run_template(client, TPL, date(2026, 11, 13), False, lambda *_: None, ref=ref)
+        self.assertEqual(w.date_of("1", "Date"), "2026-11-09")
+        self.assertEqual(w.date_of("1a", "Date"), "2026-08-31")   # +73, its own shift
+        self.assertEqual(w.date_of("2", "Date"), "2026-11-09")
+        self.assertEqual(w.date_of("2a", "Date"), "2026-09-09")   # +8, its own shift
+
+    def test_too_many_copies_is_refused(self):
+        dbs = [database(f"d{i}", "Feedback Log", {"type": "page_id", "page_id": f"P{i}"}) for i in range(4)]
+        pages = [page(f"r{i}", "Caught it", f"d{i}", Date="2026-08-28") for i in range(4)]
+        w = FakeNotion(dbs, pages)
+        with self.assertRaises(r.TemplateError) as cm:
+            r.locate([("NOTION_TOKEN", w)], TPL)
+        self.assertIn("4 copies found", str(cm.exception))
+
+    def test_single_copy_lookup_still_refuses_two(self):
         dbs = [database("x", "Feedback Log", {"type": "page_id", "page_id": "P1"}),
                database("y", "Feedback Log", {"type": "page_id", "page_id": "P1 copy"})]
         pages = [page("1", "Caught it", "x", Date="2026-08-28"),
                  page("2", "Caught it", "y", Date="2026-08-28")]
         w = FakeNotion(dbs, pages)
-        with self.assertRaises(r.TemplateError) as cm:
+        with self.assertRaises(r.TemplateError):
             r.run_template(w, TPL, date(2026, 11, 13), False, lambda *_: None)
         self.assertEqual(w.patches, [])
-        msg = str(cm.exception)
-        self.assertIn("https://www.notion.so/P1 copy", msg)
-        self.assertIn("Disconnect", msg)
 
     def test_duplicate_row_inside_one_template_says_rename(self):
         dbs = [database("x", "Feedback Log", {"type": "page_id", "page_id": "P1"})]
@@ -327,14 +350,16 @@ class TwoWorkspaceTests(unittest.TestCase):
         self.assertEqual(holder.date_of("ref", "Date"), "2026-11-09")
         self.assertTrue(any("found via NOTION_TOKEN_2" in line for line in lines))
 
-    def test_template_in_both_workspaces_is_refused(self):
+    def test_copies_in_both_workspaces_are_each_refreshed(self):
         a, b = self.perf_in(), self.perf_in()
         lines = []
         code = r.main(["--today", "2026-11-13", "--only", "Performance & Feedback Tracker"],
                       clients=[("NOTION_TOKEN", a), ("NOTION_TOKEN_2", b)], out=lines.append)
-        self.assertEqual(code, 1)
-        self.assertEqual(a.patches + b.patches, [])
-        self.assertTrue(any("more than one workspace" in line for line in lines))
+        self.assertEqual(code, 0)
+        self.assertEqual(a.date_of("ref", "Date"), "2026-11-09")
+        self.assertEqual(b.date_of("ref", "Date"), "2026-11-09")
+        self.assertTrue(any("found via NOTION_TOKEN in" in line for line in lines))
+        self.assertTrue(any("found via NOTION_TOKEN_2 in" in line for line in lines))
 
     def test_tokens_are_read_in_order_and_blanks_ignored(self):
         env = {"NOTION_TOKEN_2": "b", "NOTION_TOKEN": "a", "NOTION_TOKEN_3": " ", "OTHER": "x"}

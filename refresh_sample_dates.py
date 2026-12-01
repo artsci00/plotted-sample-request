@@ -30,7 +30,8 @@ from zoneinfo import ZoneInfo
 API = "https://api.notion.com/v1"
 NOTION_VERSION = "2022-06-28"
 TZ = ZoneInfo("America/Los_Angeles")
-MAX_SHIFT_DAYS = 400          # anything bigger means the reference row is wrong
+MAX_SHIFT_DAYS = 400
+MAX_COPIES = 3          # published template + Gumroad delivery copy, with room for one more          # anything bigger means the reference row is wrong
 EXCLUDE_PROPERTIES = {"published"}   # real publication dates of real articles
 
 # ref_offset: where the reference row's date belongs, in days from today.
@@ -242,8 +243,11 @@ def describe_page(client, page_id):
     return f"'{page_title(pg)}'" + (f" ({url})" if url else "")
 
 
-def find_reference(client, tpl, cache=None):
-    """Returns (db, row, start, home page id)."""
+def find_references(client, tpl, cache=None):
+    """Every copy of the template this client can see, one (db, row, start, home page id) each.
+
+    A template can have several copies, such as the Marketplace original and a Gumroad
+    delivery copy. Each has its own reference row, so each is refreshed on its own."""
     ref = tpl["ref"]
     cache = {} if cache is None else cache
     matches = []
@@ -266,36 +270,43 @@ def find_reference(client, tpl, cache=None):
     if not matches:
         raise NotFound(f"'{ref['db']}' database found ({len(mine)}), but no row named "
                        f"'{ref['row']}' with a {ref['prop']} date")
-    if len(matches) > 1:
-        roots = [m[3] for m in matches]
-        if len(set(roots)) == 1:
-            raise TemplateError(f"{len(matches)} rows named '{ref['row']}' inside the same template "
-                                f"{describe_page(client, roots[0])}; rename or delete the extra one")
-        places = "; ".join(describe_page(client, rp) for rp in dict.fromkeys(roots))
-        raise TemplateError(f"reference row '{ref['row']}' is in {len(set(roots))} different pages: {places}. "
-                            f"Disconnect the integration from every one except the published template")
-    return matches[0]
+    by_home = {}
+    for m in matches:
+        by_home.setdefault(m[3], []).append(m)
+    for home, ms in by_home.items():
+        if len(ms) > 1:
+            raise TemplateError(f"{len(ms)} rows named '{ref['row']}' inside the same template "
+                                f"{describe_page(client, home)}; rename or delete the extra one")
+    return [ms[0] for ms in by_home.values()]
+
+
+def find_reference(client, tpl, cache=None):
+    """The single copy of a template; refuses if the client sees more than one."""
+    refs = find_references(client, tpl, cache)
+    if len(refs) > 1:
+        places = "; ".join(describe_page(client, r[3]) for r in refs)
+        raise TemplateError(f"reference row '{tpl['ref']['row']}' is in {len(refs)} different pages: {places}")
+    return refs[0]
 
 
 def locate(clients, tpl):
-    """Find which workspace holds the template. clients is a list of (label, client)."""
+    """Every copy of the template across all workspaces, as (label, client, ref) tuples."""
     found, misses = [], []
     for label, client in clients:
         try:
-            found.append((label, client, find_reference(client, tpl)))
+            found += [(label, client, ref) for ref in find_references(client, tpl)]
         except NotFound as e:
             misses.append(f"{label}: {e}")
-            continue
         except TemplateError as e:
             raise TemplateError(f"{e} (seen via {label})") if len(clients) > 1 else e
     if not found:
         raise TemplateError("template not found. " + "; ".join(misses) +
                             ". Is the integration connected to this template's page?")
-    if len(found) > 1:
-        names = ", ".join(f[0] for f in found)
-        raise TemplateError(f"this template's reference row is in more than one workspace ({names}); "
-                            f"disconnect the copy that isn't the published one")
-    return found[0]
+    if len(found) > MAX_COPIES:
+        places = "; ".join(f"{describe_page(c, r[3])} via {lbl}" for lbl, c, r in found)
+        raise TemplateError(f"{len(found)} copies found, more than the {MAX_COPIES} expected: {places}. "
+                            f"Disconnect the integration from drafts and test copies")
+    return found
 
 
 def run_template(client, tpl, today, dry_run, log, ref=None):
@@ -385,17 +396,23 @@ def main(argv=None, clients=None, out=print):
     for tpl in templates:
         out(f"\n{tpl['name']}")
         try:
-            label, client, ref = locate(clients, tpl)
-            where = describe_page(client, ref[3])
-            out(f"  found via {label} in {where}" if len(clients) > 1 else f"  found in {where}")
-            written, failed = run_template(client, tpl, today, args.dry_run, out, ref=ref)
-            if written or failed:
-                verb = "would update" if args.dry_run else "updated"
-                out(f"  {verb} {written} pages" + (f", {failed} failed" if failed else ""))
-            errors += failed > 0
+            copies = locate(clients, tpl)
         except (TemplateError, RuntimeError) as e:
             errors += 1
             out(f"  ERROR: {e}")
+            continue
+        for label, client, ref in copies:
+            try:
+                where = describe_page(client, ref[3])
+                out(f"  found via {label} in {where}" if len(clients) > 1 else f"  found in {where}")
+                written, failed = run_template(client, tpl, today, args.dry_run, out, ref=ref)
+                if written or failed:
+                    verb = "would update" if args.dry_run else "updated"
+                    out(f"  {verb} {written} pages" + (f", {failed} failed" if failed else ""))
+                errors += failed > 0
+            except (TemplateError, RuntimeError) as e:
+                errors += 1
+                out(f"  ERROR: {e}")
     out(f"\nDone with {errors} problem(s)." if errors else "\nDone.")
     return 1 if errors else 0
 
