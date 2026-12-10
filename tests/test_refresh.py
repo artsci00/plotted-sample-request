@@ -304,7 +304,7 @@ class TemplatePageTests(unittest.TestCase):
         self.assertEqual(w.date_of("x", "Date"), "2026-01-01")
 
     def test_page_name_separates_templates_sharing_a_database(self):
-        # The Scholar and Assignment Tracker both have "Assignments & Tasks" with the same row.
+        # Two templates can hold a same-named database with the same row; the page name tells them apart.
         def tpl(name, page_name, offset):
             return {"name": name, "page": page_name,
                     "ref": {"db": "Assignments & Tasks", "row": "Calculus Problem Set 4",
@@ -319,6 +319,23 @@ class TemplatePageTests(unittest.TestCase):
         r.run_template(w, tpl("AT", "Assignment Tracker", 1), date(2026, 11, 16), False, lambda *_: None)
         self.assertEqual(w.date_of("a1", "Due Date"), "2026-11-17")
         self.assertEqual(w.date_of("s1", "Due Date"), "2026-11-22")
+
+    def test_assignment_tracker_uses_its_own_database_name(self):
+        # The free tracker's database is "Assignments"; The Scholar keeps "Assignments & Tasks".
+        tracker = next(t for t in r.TEMPLATES if t["name"] == "Assignment Tracker")
+        scholar = next(t for t in r.TEMPLATES if t["name"] == "The Scholar")
+        dbs = [database("s", "Assignments & Tasks", {"type": "page_id", "page_id": "SCH"}),
+               database("a", "Assignments", {"type": "page_id", "page_id": "AT"})]
+        pages = [page("s1", "Calculus Problem Set 4", "s", Due_Date="2026-11-22"),
+                 page("a1", "Calculus Problem Set 4", "a", Due_Date="2026-09-01")]
+        w = FakeNotion(dbs, pages, page_titles={"SCH": "The Scholar \u2014 Student Planner & Grade Tracker",
+                                                "AT": "Assignment Tracker"})
+        r.run_template(w, tracker, date(2026, 11, 16), False, lambda *_: None)
+        self.assertEqual(w.date_of("a1", "Due Date"), "2026-11-17")
+        self.assertEqual(w.date_of("s1", "Due Date"), "2026-11-22")
+        r.run_template(w, scholar, date(2026, 11, 16), False, lambda *_: None)
+        self.assertEqual(w.date_of("s1", "Due Date"), "2026-11-22")
+        self.assertEqual(w.date_of("a1", "Due Date"), "2026-11-17")
 
 
 class MissingTargetTests(unittest.TestCase):

@@ -65,9 +65,9 @@ TEMPLATES = [
              "offset": 6},
      "targets": ["Assignments & Tasks"]},
     {"name": "Assignment Tracker", "page": "Assignment Tracker",
-     "ref": {"db": "Assignments & Tasks", "row": "Calculus Problem Set 4", "prop": "Due Date",
+     "ref": {"db": "Assignments", "row": "Calculus Problem Set 4", "prop": "Due Date",
              "offset": 1},
-     "targets": ["Assignments & Tasks"]},
+     "targets": ["Assignments"]},
 ]
 
 
