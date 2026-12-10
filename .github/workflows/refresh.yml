@@ -31,8 +31,4 @@ jobs:
           NOTION_TOKEN_2: ${{ secrets.NOTION_TOKEN_2 || secrets.NOTION_TOKEN2 }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           ONLY: ${{ inputs.only }}
-        run: |
-          args=()
-          [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
-          [ -n "$ONLY" ] && args+=(--only "$ONLY")
-          python refresh_sample_dates.py "${args[@]}"
+        run: python probe_page.py 4968705194c54af7a262a1e2b644f2ff   # read-only probe, debug branch only
