@@ -32,7 +32,11 @@ def database(did, name, parent):
 
 
 class FakeNotion:
-    def __init__(self, dbs, pages, blocks=None, fail_on=(), page_titles=None, page_parents=None):
+    def __init__(self, dbs, pages, blocks=None, fail_on=(), page_titles=None, page_parents=None,
+                 hidden=(), children=None, missing_pages=()):
+        self.hidden = set(hidden)                # databases Notion's search leaves out
+        self.children = children or {}           # page or block id -> its child blocks
+        self.missing_pages = set(missing_pages)  # pages this key can't read
         self.page_titles = page_titles or {}
         self.page_parents = page_parents or {}
         self.dbs = {d["id"]: d for d in dbs}
@@ -44,7 +48,8 @@ class FakeNotion:
     def request(self, method, path, body=None):
         if path == "/search":
             q = r.norm(body.get("query", ""))
-            return {"results": [d for d in self.dbs.values() if q in r.norm(r.db_title(d))],
+            return {"results": [d for d in self.dbs.values()
+                                if q in r.norm(r.db_title(d)) and d["id"] not in self.hidden],
                     "has_more": False}
         if path.startswith("/databases/") and path.endswith("/query"):
             did = path.split("/")[2]
@@ -54,13 +59,20 @@ class FakeNotion:
                 rows = [p for p in rows if r.page_title(p) == f["title"]["equals"]]
             return {"results": copy.deepcopy(rows), "has_more": False}
         if path.startswith("/databases/"):
-            return self.dbs[path.split("/")[2]]
+            did = path.split("/")[2]
+            if did not in self.dbs:
+                raise RuntimeError(f"GET {path} -> 404 (simulated)")
+            return self.dbs[did]
         if method == "GET" and path.startswith("/pages/"):
             pid = path.split("/")[2]
+            if pid in self.missing_pages:
+                raise RuntimeError(f"GET {path} -> 404 (simulated)")
             return {"id": pid, "url": f"https://www.notion.so/{pid}",
                     "parent": self.page_parents.get(pid, {"type": "workspace", "workspace": True}),
                     "properties": {"title": {"type": "title",
                                              "title": title(self.page_titles.get(pid, f"Page {pid}"))}}}
+        if path.startswith("/blocks/") and "/children" in path:
+            return {"results": self.children.get(path.split("/")[2], []), "has_more": False}
         if path.startswith("/blocks/"):
             return self.blocks[path.split("/")[2]]
         if method == "PATCH" and path.startswith("/pages/"):
@@ -364,6 +376,99 @@ class TwoWorkspaceTests(unittest.TestCase):
     def test_tokens_are_read_in_order_and_blanks_ignored(self):
         env = {"NOTION_TOKEN_2": "b", "NOTION_TOKEN": "a", "NOTION_TOKEN_3": " ", "OTHER": "x"}
         self.assertEqual(r.tokens_from_env(env), [("NOTION_TOKEN", "a"), ("NOTION_TOKEN_2", "b")])
+
+
+class SearchMissTests(unittest.TestCase):
+    """Notion's search can leave out a database that the key can still read directly."""
+
+    def world(self, **kw):
+        dbs = [database("db1", "Feedback Log", {"type": "page_id", "page_id": "P1"}),
+               database("db2", "Feedback Log", {"type": "block_id", "block_id": "col"})]
+        pages = [page("r1", "Caught it", "db1", Date="2026-08-28"),
+                 page("r2", "Caught it", "db2", Date="2026-08-28")]
+        children = {"P1": [{"id": "db1", "type": "child_database"}],
+                    "P2": [{"id": "cols", "type": "column_list", "has_children": True}],
+                    "cols": [{"id": "col", "type": "column", "has_children": True}],
+                    "col": [{"id": "db2", "type": "child_database"},
+                            {"id": "linked-view", "type": "child_database"}]}
+        blocks = {"col": {"parent": {"type": "block_id", "block_id": "cols"}},
+                  "cols": {"parent": {"type": "page_id", "page_id": "P2"}}}
+        return FakeNotion(dbs, pages, blocks=blocks, children=children, **kw)
+
+    def refresh(self, w, known, report=None):
+        copies = r.locate([("NOTION_TOKEN", w)], TPL, known=known, report=report)
+        for _, client, ref in copies:
+            r.run_template(client, TPL, date(2026, 11, 13), False, lambda *_: None, ref=ref)
+        return copies
+
+    def test_copy_missing_from_search_is_read_from_its_known_page(self):
+        w, report = self.world(hidden={"db2"}), []
+        copies = self.refresh(w, ["P1", "P2"], report)
+        self.assertEqual(len(copies), 2)
+        self.assertEqual(w.date_of("r1", "Date"), "2026-11-09")
+        self.assertEqual(w.date_of("r2", "Date"), "2026-11-09")
+        self.assertEqual([k for k, _ in report], ["note"])
+        self.assertIn("search left out the copy at https://www.notion.so/P2", report[0][1])
+
+    def test_template_missing_from_search_entirely_is_still_found(self):
+        w, report = self.world(hidden={"db1", "db2"}), []
+        self.assertEqual(len(self.refresh(w, ["P1", "P2"], report)), 2)
+        self.assertEqual(w.date_of("r1", "Date"), "2026-11-09")
+        self.assertEqual(w.date_of("r2", "Date"), "2026-11-09")
+        self.assertEqual([k for k, _ in report], ["note", "note"])
+
+    def test_dashed_ids_match_known_pages(self):
+        dbs = [database("d", "Feedback Log", {"type": "page_id", "page_id": "49687051-94c5-4af7"})]
+        w = FakeNotion(dbs, [page("x", "Caught it", "d", Date="2026-08-28")])
+        report = []
+        self.assertEqual(len(r.locate([("NOTION_TOKEN", w)], TPL, known=["4968705194c54af7"], report=report)), 1)
+        self.assertEqual(report, [])
+
+    def test_without_known_pages_search_alone_decides(self):
+        w, report = self.world(hidden={"db2"}), []
+        self.assertEqual(len(self.refresh(w, [], report)), 1)
+        self.assertEqual(w.date_of("r2", "Date"), "2026-08-28")
+        self.assertEqual(report, [])
+
+    def test_known_page_no_key_can_read_is_an_error_and_the_rest_still_run(self):
+        w, report = self.world(missing_pages={"GONE"}), []
+        copies = self.refresh(w, ["P1", "P2", "GONE"], report)
+        self.assertEqual(len(copies), 2)
+        self.assertEqual([k for k, _ in report], ["error"])
+        self.assertIn("isn't visible to any key", report[0][1])
+
+    def test_readable_known_page_without_the_reference_row_is_an_error(self):
+        w, report = self.world(), []
+        w.children["EMPTY"] = []
+        self.refresh(w, ["P1", "P2", "EMPTY"], report)
+        self.assertEqual([k for k, _ in report], ["error"])
+        self.assertIn("can be read, but no 'Feedback Log' database", report[0][1])
+
+    def test_copy_outside_the_known_list_gets_a_note(self):
+        w, report = self.world(), []
+        self.assertEqual(len(self.refresh(w, ["P1"], report)), 2)
+        self.assertEqual([k for k, _ in report], ["note"])
+        self.assertIn("https://www.notion.so/P2 isn't in KNOWN_PAGES", report[0][1])
+
+    def test_main_reports_a_lost_copy_as_a_problem_but_refreshes_the_rest(self):
+        dbs = [database("db1", "Feedback Log", {"type": "page_id", "page_id": "P1"})]
+        w = FakeNotion(dbs, [page("ref", "Caught the race condition before it shipped", "db1",
+                                  Date="2026-08-28")],
+                       page_titles={"P1": "Performance & Feedback Tracker"}, missing_pages={"GONE"})
+        lines = []
+        code = r.main(["--today", "2026-11-13", "--only", "Performance & Feedback Tracker"],
+                      clients=[("NOTION_TOKEN", w)], out=lines.append,
+                      known_pages={"Performance & Feedback Tracker": ["P1", "GONE"]})
+        self.assertEqual(code, 1)
+        self.assertEqual(w.date_of("ref", "Date"), "2026-11-09")
+        self.assertTrue(any("ERROR: the known copy at https://www.notion.so/GONE" in line for line in lines))
+        self.assertEqual(lines[-1], "\nDone with 1 problem(s).")
+
+    def test_known_pages_cover_every_template(self):
+        self.assertEqual(set(r.KNOWN_PAGES), {t["name"] for t in r.TEMPLATES})
+        for ids in r.KNOWN_PAGES.values():
+            for pid in ids:
+                self.assertRegex(pid, r"^[0-9a-f]{32}$")
 
 
 if __name__ == "__main__":
