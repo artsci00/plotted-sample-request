@@ -83,10 +83,24 @@ row's date (or the offset in `TEMPLATES`) before running for real.
   connected. Disconnect them.
 - *no 'X' database inside this template* — a database was renamed. The line
   after it lists the databases the template does contain; update `targets`.
+- *the known copy at … isn't visible to any key* — a page in `KNOWN_PAGES` was
+  disconnected, moved to Trash or deleted. Reconnect it, or remove its ID if the
+  copy is gone on purpose.
+- *the known copy at … can be read, but no 'X' database … was found on it* —
+  the reference database or row was renamed in that copy.
+
+A line starting with `!` is a note, not a failure:
+
+- *Notion's search left out the copy at …* — Notion's search didn't return a
+  database it still serves. The script read the page directly and carried on.
+  Nothing to do.
+- *the copy at … isn't in KNOWN_PAGES* — a new copy was found by search. Add
+  its page ID so it stays covered if search ever leaves it out.
 - GitHub emails you when a run fails.
 
 ## Adding a template
 
 Add an entry to `TEMPLATES`: a reference database, a row title in it, a date
 property on that row, the number of days from today that date should sit, and
-the databases to move along with it.
+the databases to move along with it. Then add the page ID of each copy to
+`KNOWN_PAGES` (the 32 characters at the end of the page's URL).

@@ -70,6 +70,22 @@ TEMPLATES = [
      "targets": ["Assignments & Tasks"]},
 ]
 
+# Pages known to hold each template: the Marketplace original and any delivery copy.
+# Notion's search sometimes leaves out a database it still serves directly. A page listed
+# here that search doesn't account for is read block by block instead, so a template is
+# neither reported missing nor silently skipped. IDs come from the page's URL.
+KNOWN_PAGES = {
+    "Executive OS": ["5868a1a6a02682808ff3013968b5f3ba", "c878a1a6a026835da7fb8166f69a9401"],
+    "1:1 Meeting Tracker": ["36bd99adb6954284bc01b067398ee712"],
+    "Performance & Feedback Tracker": ["4c28a1a6a02683168a27813e20a2775d"],
+    "Career Growth Tracker": ["a603f8a914c34ede86b14b774a12392c"],
+    "Interview Loop & Scorecards": ["4b7e7d24cd544822a52c9f05dd126c90"],
+    "Research Repository OS": ["6b08a1a6a02682e1933c81a26c67c747", "3cf8a1a6a02680a0bdf0f2df24df03eb"],
+    "Competitor Signal Tracker": ["3dd8a1a6a02680be9146d4795cce1c09"],
+    "The Scholar": ["42f8a1a6a0268315983501313e70e964"],
+    "Assignment Tracker": ["4968705194c54af7a262a1e2b644f2ff"],
+}
+
 
 class TemplateError(Exception):
     pass
@@ -145,8 +161,54 @@ def find_databases(client, title):
     found = paginate(client, "POST", "/search",
                      {"query": title, "filter": {"property": "object", "value": "database"},
                       "page_size": 100})
-    return [d for d in found if d.get("object") == "database"
-            and (not title or norm(db_title(d)) == norm(title))]
+    by_id = {d["id"]: d for d in found if d.get("object") == "database"}
+    for d in getattr(client, "extra_dbs", {}).values():   # read from a known page; search left them out
+        by_id.setdefault(d["id"], d)
+    return [d for d in by_id.values() if not title or norm(db_title(d)) == norm(title)]
+
+
+def bare(page_id):
+    return (page_id or "").replace("-", "").strip()
+
+
+def page_databases(client, block_id, depth=0, out=None):
+    """The databases on a page, read block by block rather than through search."""
+    out = [] if out is None else out
+    cursor = None
+    while True:
+        query = "?page_size=100" + (f"&start_cursor={cursor}" if cursor else "")
+        try:
+            res = client.request("GET", f"/blocks/{block_id}/children{query}")
+        except RuntimeError:
+            return out                    # a block this key can't open; skip that branch
+        for block in res.get("results", []):
+            kind = block.get("type")
+            if kind == "child_database":
+                try:
+                    db = client.request("GET", f"/databases/{block['id']}")
+                except RuntimeError:
+                    continue              # a linked view of a database that lives somewhere else
+                if not (db.get("archived") or db.get("in_trash")):
+                    out.append(db)
+            elif (kind == "child_page" or block.get("has_children")) and depth < 4:
+                page_databases(client, block["id"], depth + 1, out)
+        if not res.get("has_more"):
+            return out
+        cursor = res.get("next_cursor")
+
+
+def read_known_page(client, page_id):
+    """Make the databases on a known page findable for this client. False if it can't read the page."""
+    try:
+        pg = client.request("GET", f"/pages/{page_id}")
+    except RuntimeError:
+        return False
+    if pg.get("archived") or pg.get("in_trash"):
+        return False
+    extra = vars(client).setdefault("extra_dbs", {})
+    for db in page_databases(client, page_id):
+        extra.setdefault(db["id"], db)
+    return True
 
 
 def ancestors(client, obj, cache):
@@ -289,16 +351,52 @@ def find_reference(client, tpl, cache=None):
     return refs[0]
 
 
-def locate(clients, tpl):
-    """Every copy of the template across all workspaces, as (label, client, ref) tuples."""
-    found, misses = [], []
-    for label, client in clients:
-        try:
-            found += [(label, client, ref) for ref in find_references(client, tpl)]
-        except NotFound as e:
-            misses.append(f"{label}: {e}")
-        except TemplateError as e:
-            raise TemplateError(f"{e} (seen via {label})") if len(clients) > 1 else e
+def locate(clients, tpl, known=(), report=None):
+    """Every copy of the template across all workspaces, as (label, client, ref) tuples.
+
+    `known` lists pages that should each hold a copy. Any of them that search doesn't account
+    for is read directly and the lookup repeated. `report` collects ("note" | "error", text)."""
+    report = [] if report is None else report
+    known = [bare(p) for p in known]
+
+    def search_all():
+        found, misses = [], []
+        for label, client in clients:
+            try:
+                found += [(label, client, ref) for ref in find_references(client, tpl)]
+            except NotFound as e:
+                misses.append(f"{label}: {e}")
+            except TemplateError as e:
+                raise TemplateError(f"{e} (seen via {label})") if len(clients) > 1 else e
+        return found, misses
+
+    found, misses = search_all()
+    homes = {bare(ref[3]) for _, _, ref in found}
+    absent = [p for p in known if p not in homes]
+    if absent:
+        readable = set()
+        for p in absent:
+            for _, client in clients:
+                if read_known_page(client, p):
+                    readable.add(p)
+        if readable:
+            found, misses = search_all()
+            homes = {bare(ref[3]) for _, _, ref in found}
+        for p in absent:
+            where = f"https://www.notion.so/{p}"
+            if p in homes:
+                report.append(("note", f"Notion's search left out the copy at {where}; read it from the page instead"))
+            elif p in readable:
+                report.append(("error", f"the known copy at {where} can be read, but no '{tpl['ref']['db']}' database "
+                                        f"with a row named '{tpl['ref']['row']}' was found on it"))
+            else:
+                report.append(("error", f"the known copy at {where} isn't visible to any key. Reconnect the "
+                                        f"integration to that page, or remove its ID from KNOWN_PAGES if the copy is gone"))
+    if known:
+        for _, _, ref in found:
+            if bare(ref[3]) not in known:
+                report.append(("note", f"the copy at https://www.notion.so/{bare(ref[3])} isn't in KNOWN_PAGES; "
+                                       f"add its ID so it stays covered if search ever leaves it out"))
     if not found:
         raise TemplateError("template not found. " + "; ".join(misses) +
                             ". Is the integration connected to this template's page?")
@@ -372,7 +470,7 @@ def tokens_from_env(env=os.environ):
     return [(n, env[n].strip()) for n in names]
 
 
-def main(argv=None, clients=None, out=print):
+def main(argv=None, clients=None, out=print, known_pages=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true", help="show what would change, write nothing")
     ap.add_argument("--only", help="run one template by name")
@@ -385,6 +483,8 @@ def main(argv=None, clients=None, out=print):
             out("No NOTION_TOKEN secrets are set")
             return 2
         clients = [(name, NotionClient(tok)) for name, tok in tokens]
+        known_pages = KNOWN_PAGES if known_pages is None else known_pages
+    known_pages = known_pages or {}      # clients handed in (tests) bring their own pages
     today = date.fromisoformat(args.today) if args.today else datetime.now(TZ).date()
     templates = [t for t in TEMPLATES if not args.only or norm(t["name"]) == norm(args.only)]
     if not templates:
@@ -395,12 +495,18 @@ def main(argv=None, clients=None, out=print):
     errors = 0
     for tpl in templates:
         out(f"\n{tpl['name']}")
+        report = []
         try:
-            copies = locate(clients, tpl)
+            copies = locate(clients, tpl, known_pages.get(tpl["name"], ()), report)
         except (TemplateError, RuntimeError) as e:
             errors += 1
             out(f"  ERROR: {e}")
+            for _, text in report:
+                out(f"    {text}")
             continue
+        for kind, text in report:
+            if kind == "note":
+                out(f"  ! {text}")
         for label, client, ref in copies:
             try:
                 where = describe_page(client, ref[3])
@@ -413,6 +519,10 @@ def main(argv=None, clients=None, out=print):
             except (TemplateError, RuntimeError) as e:
                 errors += 1
                 out(f"  ERROR: {e}")
+        for kind, text in report:
+            if kind == "error":
+                errors += 1
+                out(f"  ERROR: {text}")
     out(f"\nDone with {errors} problem(s)." if errors else "\nDone.")
     return 1 if errors else 0
 
